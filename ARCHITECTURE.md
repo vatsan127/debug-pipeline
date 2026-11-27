@@ -57,7 +57,7 @@ sequenceDiagram
     participant LLM as LLM
 
     Note over KI,VS: Ingest - POST /refresh
-    KI->>CH: solved RCAs (type DB; files read from disk)
+    KI->>CH: solved RCAs (DB refresh)
     CH-->>KI: error_rca rows
     KI->>EM: chunk text
     EM-->>KI: vector
@@ -131,6 +131,7 @@ Database `debug_pipeline`, plus one Redis index per project.
 
 ```mermaid
 erDiagram
+    direction LR
     general_logs {
         String thread_name
         LowCardinality application
