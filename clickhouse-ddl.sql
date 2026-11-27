@@ -30,7 +30,9 @@ CREATE TABLE IF NOT EXISTS debug_pipeline.error_logs
     sequence_number UInt64,
     trace_id        String,
     log_details     String,
-    fingerprint     String DEFAULT ''
+    fingerprint     String DEFAULT '',
+    retry_count     UInt8 DEFAULT 0,
+    debug_status    LowCardinality(String) DEFAULT ''
 )
 ENGINE = MergeTree
 PARTITION BY toDate(timestamp)

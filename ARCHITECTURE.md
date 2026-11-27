@@ -12,7 +12,7 @@ A failed QA request becomes a first-level root-cause analysis (RCA), with no man
 | Repeated errors | Triaged each time | Grouped by fingerprint, one RCA |
 | Root cause | Developer reads trace and code | Gemini, with logs and product docs as context |
 
-- Adoption: one dependency (`log-velocity`) and a few properties.
+- Adoption: one dependency (`log-velocity`), a few properties, and a request filter that puts a new `trace_id` in MDC per request (without it, pooled threads share one id).
 - Scope: Spring Boot services, QA and release. Not production.
 
 ## Architecture overview
@@ -22,34 +22,36 @@ flowchart LR
     subgraph DATA["Data path"]
         APP["Application<br/>+ log-velocity"] --> KAFKA["Kafka<br/>app-logs, error-logs"]
         KAFKA --> CONNECT["Kafka Connect<br/>2 ClickHouse sinks"]
-        CONNECT --> CH[("ClickHouse<br/>general_logs, error_logs<br/>error_rca, offer_allocation")]
+        CONNECT --> CH[("ClickHouse<br/>general_logs, error_logs<br/>error_rca")]
     end
 
     subgraph AI["AI path"]
         ANALYZER["debug-analyzer<br/>poll, fingerprint, RCA"]
-        GEMINI["Gemini<br/>RCA + embeddings"]
-        REDIS[("Redis 8<br/>vector index per project")]
         INGESTOR["knowledge-ingestor<br/>POST /refresh: docs + RCAs"]
+        EMBED["Embedding model<br/>gemini-embedding-001"]
+        REDIS[("Redis 8<br/>vector index per project")]
+        LLM["LLM<br/>gemini-4-argon"]
     end
 
     CH -- "unprocessed errors" --> ANALYZER
-    ANALYZER <-- "context in, RCA out" --> GEMINI
-    ANALYZER -- "retrieve top chunks" --> REDIS
-    INGESTOR -- "store chunks" --> REDIS
-    INGESTOR -- "embed" --> GEMINI
+    INGESTOR <-- "chunk text in, vector out" --> EMBED
+    INGESTOR -- "store chunk + vector" --> REDIS
+    ANALYZER <-- "error text in, vector out" --> EMBED
+    ANALYZER <-- "vector search, top chunks" --> REDIS
+    ANALYZER <-- "context in, RCA out" --> LLM
 ```
 
 - Data path: no custom code after the starter.
-- AI path: reads only ClickHouse and Redis.
+- AI path: the apps call the embedding model, Redis and the LLM; the models never call Redis.
 
 ## Components
 
 | Component | Type | Responsibility |
 | --- | --- | --- |
 | `log-velocity` | Spring Boot starter | Logback events to Kafka as JSON: ERROR to `error-logs`, rest to `app-logs`, keyed by trace id |
-| Application | Spring Boot service | Business service whose errors are analysed; adds `log-velocity` |
+| Application | Spring Boot service | Business service whose errors are analysed; adds `log-velocity` and a per-request `trace_id` filter |
 | Kafka + Kafka Connect | Confluent 7.7, standalone Connect | Log topics; two ClickHouse sinks |
-| ClickHouse | Columnar database | Logs, RCA dictionary, app data |
+| ClickHouse | Columnar database | Logs, RCA dictionary |
 | `debug-analyzer` | Spring Boot service | Polls errors, fingerprints, gathers context, calls Gemini |
 | `knowledge-ingestor` | Spring Boot service | `POST /refresh`: embeds docs and solved RCAs into Redis |
 | Redis 8 | Vector store | Embedded knowledge, one index per project |
@@ -61,28 +63,76 @@ flowchart LR
 flowchart TD
     FAIL["Request fails<br/>trnx id = trace_id in MDC"] --> ROW["ERROR row in error_logs<br/>fingerprint empty"]
     ROW --> POLL["Analyzer polls every 30 s<br/>computes fingerprint"]
-    POLL --> KNOWN{"Fingerprint in<br/>error_rca?"}
+    POLL --> KNOWN{"error_rca status<br/>ANALYSED?"}
     KNOWN -- "yes" --> REUSE["Reuse stored RCA<br/>no Gemini call"]
-    KNOWN -- "no" --> GATHER["Insert NEW in error_rca<br/>gather timeline + RAG"]
-    GATHER --> GEMINI["Gemini debug agent<br/>store RCA, ANALYSED"]
+    KNOWN -- "no / missing / NEW / FAILED" --> GATHER["Upsert NEW in error_rca<br/>gather timeline + RAG"]
+    GATHER --> GEMINI["Gemini debug agent"]
+    GEMINI -- "RCA ok" --> STORE["Store RCA<br/>status ANALYSED"]
+    GEMINI -- "call fails" --> FAILED["Status FAILED<br/>retry_count + 1"]
     REUSE --> MARK["Mark the row<br/>UPDATE fingerprint"]
-    GEMINI --> MARK
+    STORE --> MARK
+    FAILED --> LIMIT{"retry_count<br/>reached limit?"}
+    LIMIT -- "no" --> RETRY["Row left unmarked"]
+    LIMIT -- "yes" --> GIVEUP["debug_status =<br/>DEBUG_FAILED"]
+    RETRY -. "retried next poll" .-> POLL
 ```
 
 - Transaction id: links all log lines of one request.
 - Fingerprint: links all repeats of one error to one RCA.
-- The row is marked last, so a crash never leaves an error marked but unanalysed.
+- Only an `ANALYSED` RCA is reused. A crash or failed call leaves the row unmarked, so the next poll retries it.
+- Retries are counted per row in `error_logs.retry_count`. At the configured limit (`debug-analyzer` property) the row is set to `DEBUG_FAILED` and no longer polled.
+- Poll condition: `fingerprint = '' AND debug_status = ''`.
 
 ## Data model
 
 Database `debug_pipeline`, plus one Redis index per project.
 
+```mermaid
+erDiagram
+    general_logs {
+        String thread_name
+        LowCardinality application
+        LowCardinality instance_name
+        LowCardinality log_level
+        DateTime timestamp "Asia/Kolkata"
+        UInt64 sequence_number
+        String trace_id
+        String log_details "JSON"
+    }
+    error_logs {
+        String thread_name
+        LowCardinality application
+        LowCardinality instance_name
+        LowCardinality log_level
+        DateTime timestamp "Asia/Kolkata"
+        UInt64 sequence_number
+        String trace_id
+        String log_details "JSON"
+        String fingerprint "empty until analysed"
+        UInt8 retry_count "DEFAULT 0"
+        LowCardinality debug_status "empty or DEBUG_FAILED"
+    }
+    error_rca {
+        String fingerprint PK
+        LowCardinality application
+        String exception_class
+        LowCardinality status
+        String rca
+        DateTime created_at
+        DateTime updated_at "version"
+    }
+    general_logs }o--o{ error_logs : "same request (trace_id)"
+    error_logs }o--o| error_rca : "fingerprint"
+```
+
+- Links are by value; ClickHouse has no foreign keys.
+- `LowCardinality` = `LowCardinality(String)`.
+
 | Store | Written by | Key columns | Engine / retention |
 | --- | --- | --- | --- |
 | `general_logs` | Connect (`app-logs`) | trace_id, timestamp, sequence_number, log_details | MergeTree, 3 days |
-| `error_logs` | Connect (`error-logs`) | same + `fingerprint` | MergeTree, 14 days, lightweight UPDATE |
+| `error_logs` | Connect (`error-logs`) | same + `fingerprint`, `retry_count`, `debug_status` | MergeTree, 14 days, lightweight UPDATE |
 | `error_rca` | debug-analyzer | fingerprint, application, exception_class, status, rca | ReplacingMergeTree, one row per fingerprint |
-| `offer_allocation` | Application | trnx_id, customer_id, campaign/segment/offer ids, response | MergeTree |
 | Redis `<project>-kb` | knowledge-ingestor | chunk, 768-dim vector, source_id, section, application | Vector index |
 
 - `timestamp` is `DateTime('Asia/Kolkata')`: apps log IST without an offset.
@@ -125,7 +175,6 @@ Database `debug_pipeline`, plus one Redis index per project.
 | --- | --- | --- |
 | `log-velocity` | Done | Logs reach Kafka with trace id |
 | Connect → ClickHouse | Done | Row counts match Kafka; IST timestamps correct |
-| Application | Done | Only 5xx reach `error_logs`, with customer id |
 | ClickHouse schema | Done | Lightweight UPDATE tested |
 | `knowledge-ingestor` | Built | Index, chunking, delete work; embedding blocked on Gemini billing |
 | `debug-analyzer` | Coded | Not run |

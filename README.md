@@ -9,7 +9,8 @@ offer-engine (demo app) + log-velocity
    |-- logs below ERROR --> Kafka topic app-logs   --> Kafka Connect --> ClickHouse general_logs
    |-- ERROR logs -------> Kafka topic error-logs  --> Kafka Connect --> ClickHouse error_logs
                                                                             |
-debug-analyzer: polls error_logs (fingerprint = '') --> fingerprint --> error_rca lookup --> Gemini RCA
+debug-analyzer: polls error_logs (fingerprint = '' AND debug_status = '') --> fingerprint --> error_rca lookup --> Gemini RCA
+               on failure: retry_count + 1; at the limit debug_status = DEBUG_FAILED
 ```
 
 ## Repos
