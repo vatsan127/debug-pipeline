@@ -1,6 +1,6 @@
 # AI Debug Pipeline - Architecture
 
-2026-11-27
+2026-11-28
 
 ## Problem and goal
 
@@ -77,7 +77,7 @@ sequenceDiagram
 
 ### AI path: debug-analyzer
 
-Runs every 30 s. Shows a new fingerprint; reuse, failure and retry are in Data flow.
+Runs every 30 s. Shows the path for a new fingerprint; reuse, failure and retry are in Data flow.
 
 ```mermaid
 sequenceDiagram
@@ -144,7 +144,7 @@ sequenceDiagram
 | --- | --- | --- |
 | `log-velocity` | Spring Boot starter | Logback events to Kafka as JSON: ERROR to `error-logs`, rest to `app-logs`, keyed by `trace_id`; adds `commit_id` and `branch` from build info |
 | Application | Spring Boot service | Business service whose errors are analysed; adds `log-velocity` and a per-request `trace_id` filter |
-| Kafka + Kafka Connect | Confluent 7.7, standalone Connect | Log topics; two ClickHouse sinks |
+| Kafka + Kafka Connect | Message broker, connector runtime | Log topics; two ClickHouse sink connectors (standalone Connect) |
 | ClickHouse | Columnar database | Logs, RCA dictionary |
 | `debug-analyzer` | Spring Boot service | Polls errors, fingerprints, gathers context, calls the LLM |
 | `knowledge-ingestor` | Spring Boot service | `POST /refresh`: embeds docs and solved RCAs into Redis |
@@ -165,9 +165,10 @@ flowchart TD
     KNOWN -- "yes" --> REUSE["Reuse stored RCA<br/>no LLM call"]
     KNOWN -- "no" --> GATHER["Gather timeline + RAG"]
     GATHER --> CODE["Code agent<br/>source at commit_id via Git MCP"]
-    CODE --> AGENT["LLM debug agent"]
+    CODE --> AGENT["Debug agent (LLM)"]
     AGENT -- "RCA ok" --> STORE["Insert RCA<br/>into error_rca"]
-    AGENT -- "call fails" --> FAILED["retry_count + 1"]
+    CODE -- "call fails" --> FAILED["retry_count + 1"]
+    AGENT -- "call fails" --> FAILED
     REUSE --> MARK["Mark the row<br/>fingerprint, ANALYSED"]
     STORE --> MARK
     FAILED --> LIMIT{"retry_count<br/>reached limit?"}
@@ -180,6 +181,7 @@ flowchart TD
 - Fingerprint: links all repeats of one error to one RCA.
 - `error_rca` holds only solved RCAs; a row there means the fingerprint is analysed.
 - The RCA is inserted before the row is marked. A crash in between reuses the RCA on the next poll; a crash before the insert leaves the row `PENDING`.
+- A failed LLM call in either agent counts as one failed attempt.
 - Retries are counted per row in `error_logs.retry_count`. At the configured limit (`debug-analyzer` property) the row is set to `DEBUG_FAILED` and no longer polled.
 - Within one poll, a fingerprint that failed is skipped for its other rows.
 - Poll condition: `debug_status = 'PENDING'`.
