@@ -14,6 +14,7 @@ A failed QA request becomes a first-level root-cause analysis (RCA), with no man
 
 - Adoption: one dependency (`log-velocity`), a few properties, and a request filter that puts a new `trace_id` in MDC per request (without it, pooled threads share one id).
 - Scope: Spring Boot services, QA and release. Not production.
+- Every ticket is reviewed by a developer, who gives the final verdict.
 
 ## Architecture overview
 
@@ -166,8 +167,6 @@ flowchart TD
     GATHER --> CODE["Code agent<br/>source at commit_id via Git MCP"]
     CODE --> AGENT["LLM debug agent"]
     AGENT -- "RCA ok" --> STORE["Insert RCA<br/>into error_rca"]
-    AGENT -. "low confidence (planned)" .-> FALLBACK["Fallback: largest LLM"]
-    FALLBACK -.-> STORE
     AGENT -- "call fails" --> FAILED["retry_count + 1"]
     REUSE --> MARK["Mark the row<br/>fingerprint, ANALYSED"]
     STORE --> MARK
@@ -184,7 +183,6 @@ flowchart TD
 - Retries are counted per row in `error_logs.retry_count`. At the configured limit (`debug-analyzer` property) the row is set to `DEBUG_FAILED` and no longer polled.
 - Within one poll, a fingerprint that failed is skipped for its other rows.
 - Poll condition: `debug_status = 'PENDING'`.
-- Dotted path: planned, not built.
 
 ## Data model
 
@@ -253,7 +251,6 @@ erDiagram
 | Debug agent (RCA) | Large reasoning LLM | One call per new fingerprint |
 | Embeddings | Embedding model, 768 dims (to verify on first call) | Same model for ingest and query |
 | Log summary, long timelines only (planned) | Small, fast LLM | Cheap |
-| Fallback on low confidence (planned) | Largest LLM | Second opinion only |
 
 - Model names are set per step in `application.yaml`.
 - Fingerprint: application + root exception class + top app frames, no line numbers.
@@ -304,7 +301,7 @@ Next:
 | Risk | Mitigation |
 | --- | --- |
 | Fingerprint too coarse or too fine | Test on real errors |
-| Logs only, no argument capture | Good log lines; confidence score |
+| Logs only, no argument capture | Good log lines; confidence in the ticket; developer review |
 | Stale RCA after a fix: a regression reuses the old RCA | Known limitation; later, a `resolved_at` set when the Jira bug closes |
 | Unmasked QA logs sent to the model API | QA only; masking later |
 | Single analyzer instance | Accepted for the demo |
