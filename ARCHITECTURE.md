@@ -31,15 +31,21 @@ flowchart LR
         EMBED["Embedding model"]
         REDIS[("Redis 8<br/>vector index per application")]
         LLM["LLM"]
+        JAGENT["jira-agent<br/>poll RCAs without jira_id"]
+        MCP["Jira MCP server"]
     end
 
     CH -- "unprocessed errors" --> ANALYZER
     CH -- "solved RCAs" --> INGESTOR
+    CH -- "RCAs with jira_id = ''" --> JAGENT
     INGESTOR --> EMBED
     INGESTOR --> REDIS
     ANALYZER --> EMBED
     ANALYZER --> REDIS
     ANALYZER --> LLM
+    JAGENT --> LLM
+    JAGENT --> MCP
+    MCP --> JIRA["Jira"]
 ```
 
 - Data path: no custom code after the starter.
@@ -94,6 +100,32 @@ sequenceDiagram
     DA->>CH: mark row ANALYSED
 ```
 
+### AI path: jira-agent
+
+Polls `error_rca` for RCAs with `jira_id = ''`; one Jira bug per fingerprint. The LLM picks the Jira MCP tool and fills the bug from the RCA.
+
+```mermaid
+sequenceDiagram
+    participant JA as jira-agent
+    participant CH as ClickHouse
+    participant LLM as LLM
+    participant MCP as Jira MCP server
+    participant J as Jira
+
+    JA->>CH: poll error_rca FINAL with jira_id = ''
+    CH-->>JA: RCA rows
+    JA->>LLM: RCA + create-issue tool
+    LLM-->>JA: tool call create issue
+    JA->>MCP: create issue
+    MCP->>J: create bug
+    J-->>MCP: issue key
+    MCP-->>JA: issue key
+    JA->>CH: re-insert error_rca row with jira_id
+```
+
+- A failed Jira call leaves `jira_id = ''`, so the next poll retries it; the RCA is not recomputed.
+- `error_rca` is a ReplacingMergeTree: setting `jira_id` is a re-insert with a newer `updated_at`, and reads use `FINAL`.
+
 ## Components
 
 | Component | Type | Responsibility |
@@ -104,6 +136,8 @@ sequenceDiagram
 | ClickHouse | Columnar database | Logs, RCA dictionary |
 | `debug-analyzer` | Spring Boot service | Polls errors, fingerprints, gathers context, calls the LLM |
 | `knowledge-ingestor` | Spring Boot service | `POST /refresh`: embeds docs and solved RCAs into Redis |
+| `jira-agent` | Spring Boot service | Polls RCAs without `jira_id`; creates the Jira bug through MCP; stores the key |
+| Jira MCP server | MCP server | Exposes Jira issue creation as a tool |
 | Redis 8 | Vector store | Embedded knowledge, one index per application |
 | Embedding model | Model API | Text to vector, for ingest and query |
 | LLM | Model API | RCA reasoning |
@@ -173,7 +207,8 @@ erDiagram
         String fingerprint PK
         LowCardinality application
         String exception_class
-        String rca
+        String rca "JSON"
+        String jira_id "empty until the bug exists"
         DateTime created_at
         DateTime updated_at "version"
     }
@@ -188,7 +223,7 @@ erDiagram
 | --- | --- | --- | --- |
 | `general_logs` | Connect (`app-logs`) | trace_id, timestamp, sequence_number, log_details | MergeTree, 3 days |
 | `error_logs` | Connect (`error-logs`) | same + `fingerprint`, `retry_count`, `debug_status` | MergeTree, 14 days, lightweight UPDATE |
-| `error_rca` | debug-analyzer, on success only | fingerprint, application, exception_class, rca | ReplacingMergeTree, one row per fingerprint |
+| `error_rca` | debug-analyzer (on success); jira-agent (`jira_id`) | fingerprint, application, exception_class, rca, jira_id | ReplacingMergeTree, one row per fingerprint |
 | Redis `<application>-kb` | knowledge-ingestor | chunk, 768-dim vector, source_id, section, application | Vector index |
 
 - `timestamp` is `DateTime('Asia/Kolkata')`: apps log IST without an offset.
@@ -255,3 +290,4 @@ Next:
 | Single analyzer instance | Accepted for the demo |
 | Demo passwords, open ports | Restrict firewall before wider use |
 | No `commit_id` sent | Code agent cannot pin the deployed commit |
+| Jira MCP server needs a non-interactive login | API token in the MCP server's config (to verify) |

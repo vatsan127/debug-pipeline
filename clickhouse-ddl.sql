@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS debug_pipeline.error_rca
     application     LowCardinality(String),
     exception_class String,
     rca             String,
+    jira_id         String DEFAULT '',
     created_at      DateTime('Asia/Kolkata'),
     updated_at      DateTime('Asia/Kolkata')
 )
