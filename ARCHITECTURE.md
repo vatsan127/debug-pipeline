@@ -33,6 +33,7 @@ flowchart LR
         LLM["LLM"]
         JAGENT["jira-agent<br/>poll RCAs without jira_id"]
         MCP["Jira MCP server"]
+        GITMCP["Git MCP server<br/>source at commit_id"]
     end
 
     CH -- "unprocessed errors" --> ANALYZER
@@ -43,6 +44,7 @@ flowchart LR
     ANALYZER --> EMBED
     ANALYZER --> REDIS
     ANALYZER --> LLM
+    ANALYZER --> GITMCP
     JAGENT --> LLM
     JAGENT --> MCP
     MCP --> JIRA["Jira"]
@@ -83,9 +85,10 @@ sequenceDiagram
     participant EM as Embedding model
     participant VS as Redis (vector store)
     participant LLM as LLM
+    participant GM as Git MCP server
 
     DA->>CH: poll PENDING errors
-    CH-->>DA: error rows
+    CH-->>DA: error rows (with commit_id, branch)
     DA->>CH: RCA for fingerprint?
     CH-->>DA: none
     DA->>CH: request timeline by trace_id
@@ -94,7 +97,15 @@ sequenceDiagram
     EM-->>DA: query vector
     DA->>VS: vector search in the application's index
     VS-->>DA: top chunks
-    DA->>LLM: error + timeline + chunks
+    DA->>LLM: code agent: stack trace + Git tools
+    loop up to N steps
+        LLM-->>DA: tool call (read or search file)
+        DA->>GM: file at commit_id
+        GM-->>DA: file content
+        DA->>LLM: tool result
+    end
+    LLM-->>DA: code findings
+    DA->>LLM: debug agent: error + timeline + chunks + code findings
     LLM-->>DA: RCA
     DA->>CH: insert RCA into error_rca
     DA->>CH: mark row ANALYSED
@@ -130,7 +141,7 @@ sequenceDiagram
 
 | Component | Type | Responsibility |
 | --- | --- | --- |
-| `log-velocity` | Spring Boot starter | Logback events to Kafka as JSON: ERROR to `error-logs`, rest to `app-logs`, keyed by `trace_id` |
+| `log-velocity` | Spring Boot starter | Logback events to Kafka as JSON: ERROR to `error-logs`, rest to `app-logs`, keyed by `trace_id`; adds `commit_id` and `branch` from build info |
 | Application | Spring Boot service | Business service whose errors are analysed; adds `log-velocity` and a per-request `trace_id` filter |
 | Kafka + Kafka Connect | Confluent 7.7, standalone Connect | Log topics; two ClickHouse sinks |
 | ClickHouse | Columnar database | Logs, RCA dictionary |
@@ -138,6 +149,7 @@ sequenceDiagram
 | `knowledge-ingestor` | Spring Boot service | `POST /refresh`: embeds docs and solved RCAs into Redis |
 | `jira-agent` | Spring Boot service | Polls RCAs without `jira_id`; creates the Jira bug through MCP; stores the key |
 | Jira MCP server | MCP server | Exposes Jira issue creation as a tool |
+| Git MCP server | MCP server | Exposes read and search of repository files at a commit as tools |
 | Redis 8 | Vector store | Embedded knowledge, one index per application |
 | Embedding model | Model API | Text to vector, for ingest and query |
 | LLM | Model API | RCA reasoning |
@@ -151,7 +163,8 @@ flowchart TD
     POLL --> KNOWN{"RCA for fingerprint<br/>in error_rca?"}
     KNOWN -- "yes" --> REUSE["Reuse stored RCA<br/>no LLM call"]
     KNOWN -- "no" --> GATHER["Gather timeline + RAG"]
-    GATHER --> AGENT["LLM debug agent"]
+    GATHER --> CODE["Code agent<br/>source at commit_id via Git MCP"]
+    CODE --> AGENT["LLM debug agent"]
     AGENT -- "RCA ok" --> STORE["Insert RCA<br/>into error_rca"]
     AGENT -. "low confidence (planned)" .-> FALLBACK["Fallback: largest LLM"]
     FALLBACK -.-> STORE
@@ -188,6 +201,8 @@ erDiagram
         DateTime timestamp "Asia/Kolkata"
         UInt64 sequence_number
         String trace_id
+        String commit_id "from build info"
+        LowCardinality branch
         String log_details "JSON"
     }
     error_logs {
@@ -198,6 +213,8 @@ erDiagram
         DateTime timestamp "Asia/Kolkata"
         UInt64 sequence_number
         String trace_id
+        String commit_id "from build info"
+        LowCardinality branch
         String log_details "JSON"
         String fingerprint "set when processed"
         UInt8 retry_count "DEFAULT 0"
@@ -221,7 +238,7 @@ erDiagram
 
 | Store | Written by | Main columns | Engine / retention |
 | --- | --- | --- | --- |
-| `general_logs` | Connect (`app-logs`) | trace_id, timestamp, sequence_number, log_details | MergeTree, 3 days |
+| `general_logs` | Connect (`app-logs`) | trace_id, timestamp, sequence_number, commit_id, branch, log_details | MergeTree, 3 days |
 | `error_logs` | Connect (`error-logs`) | same + `fingerprint`, `retry_count`, `debug_status` | MergeTree, 14 days, lightweight UPDATE |
 | `error_rca` | debug-analyzer (on success); jira-agent (`jira_id`) | fingerprint, application, exception_class, rca, jira_id | ReplacingMergeTree, one row per fingerprint |
 | Redis `<application>-kb` | knowledge-ingestor | chunk, 768-dim vector, source_id, section, application | Vector index |
@@ -232,15 +249,16 @@ erDiagram
 
 | Step | Model | Note |
 | --- | --- | --- |
+| Code agent | Mid-size LLM | Many tool calls, mid cost |
 | Debug agent (RCA) | Large reasoning LLM | One call per new fingerprint |
 | Embeddings | Embedding model, 768 dims (to verify on first call) | Same model for ingest and query |
 | Log summary, long timelines only (planned) | Small, fast LLM | Cheap |
-| Code agent (planned) | Mid-size LLM | Many calls, mid cost |
 | Fallback on low confidence (planned) | Largest LLM | Second opinion only |
 
 - Model names are set per step in `application.yaml`.
 - Fingerprint: application + root exception class + top app frames, no line numbers.
-- Context: request timeline by `trace_id`, trimmed stack trace, top Redis chunks.
+- Context: request timeline by `trace_id`, trimmed stack trace, top Redis chunks, code findings.
+- Code agent: reads and searches the source at the error row's `commit_id` (falls back to `branch`) through Git MCP tools, read-only, up to N steps. Repo per application: config map in `debug-analyzer`.
 - RAG ingest: `{type: FILE | DB, source, index, metadata}`. File: one chunk per section. Table: one chunk per row. A refresh replaces the source's chunks.
 - RAG index: one per application, named `<application>-kb`. The analyzer searches the index of the failing row's `application`.
 - Output: title, summary, root cause, evidence, fix, confidence, stored as JSON in `error_rca.rca`.
@@ -266,18 +284,20 @@ erDiagram
 
 | Area | Status | Verified |
 | --- | --- | --- |
-| `log-velocity` | Done | Logs reach Kafka with `trace_id` |
+| `log-velocity` | Done, except `commit_id` and `branch` (designed, not built) | Logs reach Kafka with `trace_id` |
 | Connect → ClickHouse | Done | Row counts match Kafka; IST timestamps correct |
-| ClickHouse schema | Done, except `retry_count` and `debug_status` (in DDL, not yet on the live table) | Lightweight UPDATE tested |
+| ClickHouse schema | Done, except `commit_id`, `branch`, `retry_count`, `debug_status`, `jira_id` (in DDL, not on the live tables) | Lightweight UPDATE tested |
 | `knowledge-ingestor` | Built | Index, chunking, delete work; embedding blocked on model API billing |
-| `debug-analyzer` | Coded | Not run |
+| `debug-analyzer` | Poller coded | Not run |
+| `jira-agent` | Designed | — |
 
 Next:
 
 1. Model API billing; ingest the application's knowledge doc.
-2. Analyzer: parse, fingerprint, write `error_rca`, mark the row; retry count and `DEBUG_FAILED`.
-3. Gather timeline + RAG; call the debug agent; store the RCA.
-4. Evaluate on the application's errors; then code agent and Jira.
+2. `log-velocity`: send `commit_id` and `branch`.
+3. Analyzer: parse, fingerprint, write `error_rca`, mark the row; retry count and `DEBUG_FAILED`.
+4. Gather timeline + RAG; code agent; debug agent; store the RCA.
+5. `jira-agent`; evaluate on the application's errors.
 
 ## Risks
 
@@ -289,5 +309,5 @@ Next:
 | Unmasked QA logs sent to the model API | QA only; masking later |
 | Single analyzer instance | Accepted for the demo |
 | Demo passwords, open ports | Restrict firewall before wider use |
-| No `commit_id` sent | Code agent cannot pin the deployed commit |
+| Build without Git info: empty `commit_id` | Code agent falls back to `branch`, else skips the code step |
 | Jira MCP server needs a non-interactive login | API token in the MCP server's config (to verify) |

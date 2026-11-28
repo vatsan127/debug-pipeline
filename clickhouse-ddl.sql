@@ -13,6 +13,8 @@ CREATE TABLE IF NOT EXISTS debug_pipeline.general_logs
     timestamp       DateTime('Asia/Kolkata'),
     sequence_number UInt64,
     trace_id        String,
+    commit_id       String DEFAULT '',
+    branch          LowCardinality(String) DEFAULT '',
     log_details     String
 )
 ENGINE = MergeTree
@@ -29,6 +31,8 @@ CREATE TABLE IF NOT EXISTS debug_pipeline.error_logs
     timestamp       DateTime('Asia/Kolkata'),
     sequence_number UInt64,
     trace_id        String,
+    commit_id       String DEFAULT '',
+    branch          LowCardinality(String) DEFAULT '',
     log_details     String,
     fingerprint     String DEFAULT '',
     retry_count     UInt8 DEFAULT 0,
