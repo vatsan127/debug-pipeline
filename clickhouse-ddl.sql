@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS debug_pipeline.error_logs
     log_details     String,
     fingerprint     String DEFAULT '',
     retry_count     UInt8 DEFAULT 0,
-    debug_status    LowCardinality(String) DEFAULT ''
+    debug_status    LowCardinality(String) DEFAULT 'PENDING'
 )
 ENGINE = MergeTree
 PARTITION BY toDate(timestamp)
@@ -45,7 +45,6 @@ CREATE TABLE IF NOT EXISTS debug_pipeline.error_rca
     fingerprint     String,
     application     LowCardinality(String),
     exception_class String,
-    status          LowCardinality(String),
     rca             String,
     created_at      DateTime('Asia/Kolkata'),
     updated_at      DateTime('Asia/Kolkata')

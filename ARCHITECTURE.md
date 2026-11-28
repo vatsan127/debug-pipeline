@@ -78,11 +78,10 @@ sequenceDiagram
     participant VS as Redis (vector store)
     participant LLM as LLM
 
-    DA->>CH: poll unprocessed errors
+    DA->>CH: poll PENDING errors
     CH-->>DA: error rows
-    DA->>CH: error_rca status for fingerprint
-    CH-->>DA: missing / NEW / FAILED
-    DA->>CH: upsert NEW in error_rca
+    DA->>CH: RCA for fingerprint?
+    CH-->>DA: none
     DA->>CH: request timeline by trace_id
     CH-->>DA: log lines
     DA->>EM: error text
@@ -91,7 +90,8 @@ sequenceDiagram
     VS-->>DA: top chunks
     DA->>LLM: error + timeline + chunks
     LLM-->>DA: RCA
-    DA->>CH: store RCA (ANALYSED), mark row
+    DA->>CH: insert RCA into error_rca
+    DA->>CH: mark row ANALYSED
 ```
 
 ## Components
@@ -112,29 +112,31 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-    FAIL["Request fails<br/>new trace_id in MDC"] --> ROW["ERROR row in error_logs<br/>fingerprint empty"]
-    ROW --> POLL["Analyzer polls every 30 s<br/>computes fingerprint"]
-    POLL --> KNOWN{"error_rca status<br/>ANALYSED?"}
+    FAIL["Request fails<br/>new trace_id in MDC"] --> ROW["ERROR row in error_logs<br/>debug_status PENDING"]
+    ROW --> POLL["Analyzer polls PENDING every 30 s<br/>computes fingerprint"]
+    POLL --> KNOWN{"RCA for fingerprint<br/>in error_rca?"}
     KNOWN -- "yes" --> REUSE["Reuse stored RCA<br/>no LLM call"]
-    KNOWN -- "missing / NEW / FAILED" --> GATHER["Upsert NEW in error_rca<br/>gather timeline + RAG"]
+    KNOWN -- "no" --> GATHER["Gather timeline + RAG"]
     GATHER --> AGENT["LLM debug agent"]
-    AGENT -- "RCA ok" --> STORE["Store RCA<br/>status ANALYSED"]
+    AGENT -- "RCA ok" --> STORE["Insert RCA<br/>into error_rca"]
     AGENT -. "low confidence (planned)" .-> FALLBACK["Fallback: largest LLM"]
     FALLBACK -.-> STORE
-    AGENT -- "call fails" --> FAILED["Status FAILED<br/>retry_count + 1"]
-    REUSE --> MARK["Mark the row<br/>UPDATE fingerprint"]
+    AGENT -- "call fails" --> FAILED["retry_count + 1"]
+    REUSE --> MARK["Mark the row<br/>fingerprint, ANALYSED"]
     STORE --> MARK
     FAILED --> LIMIT{"retry_count<br/>reached limit?"}
-    LIMIT -- "no" --> RETRY["Row left unmarked"]
+    LIMIT -- "no" --> RETRY["Row stays PENDING"]
     LIMIT -- "yes" --> GIVEUP["debug_status =<br/>DEBUG_FAILED"]
-    RETRY -. "retried next poll" .-> POLL
+    RETRY -- "next poll" --> POLL
 ```
 
 - `trace_id`: links all log lines of one request.
 - Fingerprint: links all repeats of one error to one RCA.
-- Only an `ANALYSED` RCA is reused. A crash or failed call leaves the row unmarked, so the next poll retries it.
+- `error_rca` holds only solved RCAs; a row there means the fingerprint is analysed.
+- The RCA is inserted before the row is marked. A crash in between reuses the RCA on the next poll; a crash before the insert leaves the row `PENDING`.
 - Retries are counted per row in `error_logs.retry_count`. At the configured limit (`debug-analyzer` property) the row is set to `DEBUG_FAILED` and no longer polled.
-- Poll condition: `fingerprint = '' AND debug_status = ''`.
+- Within one poll, a fingerprint that failed is skipped for its other rows.
+- Poll condition: `debug_status = 'PENDING'`.
 - Dotted path: planned, not built.
 
 ## Data model
@@ -163,15 +165,14 @@ erDiagram
         UInt64 sequence_number
         String trace_id
         String log_details "JSON"
-        String fingerprint "empty until analysed"
+        String fingerprint "set when processed"
         UInt8 retry_count "DEFAULT 0"
-        LowCardinality debug_status "empty or DEBUG_FAILED"
+        LowCardinality debug_status "PENDING, ANALYSED, DEBUG_FAILED"
     }
     error_rca {
         String fingerprint PK
         LowCardinality application
         String exception_class
-        LowCardinality status
         String rca
         DateTime created_at
         DateTime updated_at "version"
@@ -187,7 +188,7 @@ erDiagram
 | --- | --- | --- | --- |
 | `general_logs` | Connect (`app-logs`) | trace_id, timestamp, sequence_number, log_details | MergeTree, 3 days |
 | `error_logs` | Connect (`error-logs`) | same + `fingerprint`, `retry_count`, `debug_status` | MergeTree, 14 days, lightweight UPDATE |
-| `error_rca` | debug-analyzer | fingerprint, application, exception_class, status, rca | ReplacingMergeTree, one row per fingerprint |
+| `error_rca` | debug-analyzer, on success only | fingerprint, application, exception_class, rca | ReplacingMergeTree, one row per fingerprint |
 | Redis `<application>-kb` | knowledge-ingestor | chunk, 768-dim vector, source_id, section, application | Vector index |
 
 - `timestamp` is `DateTime('Asia/Kolkata')`: apps log IST without an offset.
@@ -249,7 +250,7 @@ Next:
 | --- | --- |
 | Fingerprint too coarse or too fine | Test on real errors |
 | Logs only, no argument capture | Good log lines; confidence score |
-| Stale RCA after a fix | `RESOLVED` status per fingerprint |
+| Stale RCA after a fix: a regression reuses the old RCA | Known limitation; later, a `resolved_at` set when the Jira bug closes |
 | Unmasked QA logs sent to the model API | QA only; masking later |
 | Single analyzer instance | Accepted for the demo |
 | Demo passwords, open ports | Restrict firewall before wider use |
